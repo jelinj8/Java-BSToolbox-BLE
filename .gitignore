@@ -6,7 +6,6 @@
 /.claude
 /log
 ble-bridge/target
-ble-bridge/Cargo.lock
 /.flattened-pom.xml
 /dependency-reduced-pom.xml
 /bin
