@@ -367,9 +367,11 @@ java -jar target/common-java-utils-ble-<version>-standalone.jar \
 This spawns the local `ble-bridge` sidecar exactly as normal, then pipes its NDJSON lines to/from
 the server over a WebSocket connection (`--token` is optional; both the name and token are sent as
 upgrade request headers, not a first JSON message, so a bad token is rejected before the handshake
-completes). It runs until terminated, reconnecting with backoff on any connection drop while keeping
-the local sidecar alive across reconnects - this mode is exclusive with the local scan/search usage
-above.
+completes). It runs until terminated, reconnecting with backoff on any connection drop. After a connection
+that was up drops, the local sidecar is restarted, so its BLE connections end with the server's
+session: a peripheral left connected would belong to no one (the next session can't reuse it - it
+doesn't advertise while connected, so a scan wouldn't find it - and other devices can't connect
+to it). This mode is exclusive with the local scan/search usage above.
 
 **Embedding the client as a library** (e.g. a desktop app that also talks to local BT hardware
 directly via `BleAdapter`) - use `cz.bliksoft.javautils.ble.remote.RemoteAdapterClient` directly

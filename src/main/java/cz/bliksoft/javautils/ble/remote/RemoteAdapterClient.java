@@ -12,6 +12,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -133,9 +134,10 @@ public final class RemoteAdapterClient implements AutoCloseable {
 				new ProcessLinePipe(NativeBinaryLoader.extract()));
 		try {
 			long backoff = INITIAL_BACKOFF_MS;
+			AtomicBoolean established = new AtomicBoolean();
 			while (!Thread.currentThread().isInterrupted()) {
 				try {
-					runOneConnection(sidecarRef);
+					runOneConnection(sidecarRef, established);
 					backoff = INITIAL_BACKOFF_MS;
 				} catch (InterruptedException e) {
 					Thread.currentThread().interrupt();
@@ -166,6 +168,14 @@ public final class RemoteAdapterClient implements AutoCloseable {
 				if (Thread.currentThread().isInterrupted()) {
 					break;
 				}
+				if (established.getAndSet(false)) {
+					// The server's session ended with the connection, the next one is a new
+					// session: a peripheral the old sidecar keeps connected would belong to no
+					// one - the server can't disconnect it, other devices can't connect to it,
+					// and it doesn't advertise, so the server's reconnect wouldn't find it.
+					LOG.info("remote connection lost - restarting the local sidecar to drop its BLE connections");
+					replaceSidecar(sidecarRef);
+				}
 				try {
 					Thread.sleep(backoff);
 				} catch (InterruptedException ie) {
@@ -179,7 +189,8 @@ public final class RemoteAdapterClient implements AutoCloseable {
 		}
 	}
 
-	private void runOneConnection(AtomicReference<ProcessLinePipe> sidecarRef) throws Exception {
+	private void runOneConnection(AtomicReference<ProcessLinePipe> sidecarRef, AtomicBoolean established)
+			throws Exception {
 		CompletableFuture<Void> connectionDone = new CompletableFuture<>();
 		HttpClient client = HttpClient.newHttpClient();
 		WebSocket.Builder builder = client.newWebSocketBuilder().header("X-BLE-Remote-Name", name);
@@ -217,6 +228,7 @@ public final class RemoteAdapterClient implements AutoCloseable {
 
 		WebSocket webSocket = builder.buildAsync(serverUri, listener).get(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 		socketRef.set(webSocket);
+		established.set(true);
 
 		ProcessLinePipe sidecar = sidecarRef.get();
 		sidecar.onLine(line -> webSocket.sendText(line, true));
@@ -244,17 +256,9 @@ public final class RemoteAdapterClient implements AutoCloseable {
 		}
 		if (SessionControl.SESSION_RESET.equals(SessionControl.typeOf(line))) {
 			try {
-				ProcessLinePipe old = sidecarRef.get();
-				// This close is intentional (a server-requested session reset, not a
-				// crash) - clear the close handler first so it doesn't masquerade as a
-				// SidecarDiedException and kill the connection we're trying to keep.
-				old.onClose(reason -> {
-				});
-				old.close();
-				ProcessLinePipe fresh = new ProcessLinePipe(NativeBinaryLoader.extract());
+				ProcessLinePipe fresh = replaceSidecar(sidecarRef);
 				fresh.onLine(l -> webSocket.sendText(l, true));
 				fresh.onClose(reason -> connectionDone.completeExceptionally(new SidecarDiedException(reason)));
-				sidecarRef.set(fresh);
 				webSocket.sendText(SessionControl.line(SessionControl.SESSION_READY), true);
 			} catch (BleSidecarException e) {
 				connectionDone.completeExceptionally(e);
@@ -266,6 +270,23 @@ public final class RemoteAdapterClient implements AutoCloseable {
 		} catch (IOException e) {
 			connectionDone.completeExceptionally(e);
 		}
+	}
+
+	/**
+	 * Replaces the local sidecar with a fresh one - all its BLE state (connections,
+	 * scans) goes with the old process. The caller wires the new one's handlers.
+	 */
+	private static ProcessLinePipe replaceSidecar(AtomicReference<ProcessLinePipe> sidecarRef)
+			throws BleSidecarException {
+		ProcessLinePipe old = sidecarRef.get();
+		// This close is intentional (a session reset, not a crash) - clear the close
+		// handler first so it doesn't masquerade as a SidecarDiedException.
+		old.onClose(reason -> {
+		});
+		old.close();
+		ProcessLinePipe fresh = new ProcessLinePipe(NativeBinaryLoader.extract());
+		sidecarRef.set(fresh);
+		return fresh;
 	}
 
 	private static final class SidecarDiedException extends RuntimeException {
